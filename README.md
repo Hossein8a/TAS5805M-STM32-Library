@@ -1,254 +1,615 @@
 # STM32 TAS5805M I2S Audio Player
 
-This project is a robust embedded audio playback system built around an STM32 microcontroller. It reads WAV audio files from an SD card using SPI and FatFs, then streams the audio data through I2S to a **TAS5805M Class-D digital amplifier**.
+This project is a robust embedded audio playback system built around an STM32 microcontroller. It reads WAV files from an SD card using SPI and FatFs, converts the audio data into the required I2S format, and streams it to a **TAS5805M Class-D digital amplifier**.
 
-The project is intended as a practical reference for developers working with STM32-based audio systems and Texas Instruments digital audio amplifiers. It provides a complete example of TAS5805M control, I2S audio streaming, DMA-based buffering, WAV file playback, and basic audio signal generation.
+The project also includes direct TAS5805M control through I2C, DMA-based audio streaming, automatic WAV playback looping, diagnostic logging, and an internal sine-wave generator for hardware testing without an SD card.
 
-## Features
+## Quick Start
 
-### Direct TAS5805M Control via I2C
+The simplest way to get the system running is:
 
-The TAS5805M is configured directly from the STM32 through I2C. The project provides functions for:
+1. Connect the STM32 to the TAS5805M using I2C, I2S, and the required control pins.
+2. Connect an SD card through SPI.
+3. Format the audio file as:
 
-* TAS5805M initialization and DSP configuration
-* Hardware reset and power-down control
-* Digital volume control from 0 to 100
-* Mono and stereo output configuration
-* Amplifier status and fault monitoring
-
-### Continuous DMA-Based Audio Streaming
-
-Audio data is transferred to the TAS5805M through I2S using DMA. A ping-pong buffering mechanism is implemented using the DMA half-transfer and transfer-complete callbacks.
-
-When one half of the buffer has been transmitted, the corresponding callback signals the main application to refill that portion while the DMA continues transmitting the other half.
-
-This approach significantly reduces processor overhead and helps maintain continuous, glitch-free audio playback.
-
-### On-the-Fly Audio Format Conversion
-
-The player is designed to read **8-bit unsigned PCM mono audio** from the WAV file and convert it to the 16-bit signed stereo format required by the I2S interface.
-
-The conversion process is:
-
-1. Convert the unsigned 8-bit sample to a signed value by subtracting 128.
-2. Shift the result left by 8 bits to expand it to 16-bit resolution.
-3. Copy the resulting sample to both the left and right channels.
-
-The conversion is performed during playback, without requiring an additional conversion buffer.
-
-### Diagnostic Functions
-
-The project includes diagnostic functions for debugging the TAS5805M and audio interface. Register values, amplifier status, and fault conditions can be reported through the selected debug interface, such as UART or ITM.
-
-These functions are useful during hardware bring-up and troubleshooting.
-
-### Built-In Sine Wave Generator
-
-A simple internal sine-wave generator is included for testing the I2S interface and TAS5805M without an SD card.
-
-The default test signal is a **440 Hz sine wave**, corresponding to the musical note A4.
-
-This allows the complete I2C, I2S, DMA, and amplifier signal path to be verified independently of the SD-card subsystem.
-
-## Audio Format Requirements
-
-To minimize SD-card SPI bandwidth and RAM usage, the player expects WAV files with the following format:
-
-| Parameter   | Required Format |
-| ----------- | --------------- |
-| Sample Rate | 48,000 Hz       |
-| Bit Depth   | 8-bit           |
-| Encoding    | Unsigned PCM    |
-| Channels    | Mono            |
-
-The WAV file should therefore contain **48 kHz, 8-bit unsigned PCM, mono audio**.
-
-For example, the audio file can be converted using **Audacity** or another audio-processing application. The resulting file should be named:
-
-```text
-music.wav
-```
-
-and placed in the **root directory of the SD card**.
-
-The current implementation assumes a standard 44-byte WAV header and skips the first 44 bytes before audio data is processed.
-
-After reaching the end of the file, playback automatically returns to the beginning, allowing the file to play continuously in a loop.
-
-> **Important:** The current implementation assumes a standard WAV header. WAV files containing extended or non-standard chunks may require a proper RIFF/WAV parser rather than simply skipping 44 bytes.
-
-## Software Architecture
-
-The audio pipeline is based on an event-driven DMA architecture.
-
-### 1. Initial Buffer Filling
-
-When playback starts, the WAV file is opened and the initial audio data is loaded into `i2s_buffer`.
-
-Once the buffer has been filled, I2S DMA transmission is started.
-
-### 2. DMA Half-Transfer Event
-
-When the DMA controller finishes transmitting the first half of the buffer, the `HAL_I2S_TxHalfCpltCallback()` callback is executed.
-
-The application sets:
+   * 48 kHz
+   * 8-bit unsigned PCM
+   * Mono
+   * WAV
+4. Rename the file to `music.wav`.
+5. Place `music.wav` in the root directory of the SD card.
+6. Initialize the peripherals generated by STM32CubeMX/CubeIDE.
+7. Initialize the TAS5805M with:
 
 ```c
-buffer_half_empty = 1;
+TAS5805M_Init(&hi2c1, true, 85, true);
 ```
 
-This indicates that the first half of the buffer is now available to be refilled.
-
-### 3. DMA Transfer-Complete Event
-
-After the second half of the buffer has been transmitted, `HAL_I2S_TxCpltCallback()` is executed.
-
-The application sets:
+8. Perform the hardware reset:
 
 ```c
-buffer_half_empty = 2;
+TAS5805M_HardwareReset(PDN_TAS_GPIO_Port, PDN_TAS_Pin);
+HAL_Delay(20);
 ```
 
-This indicates that the second half of the buffer can now be refilled.
-
-### 4. Buffer Refilling
-
-The main application continuously executes `Update_Audio()`.
-
-When `buffer_half_empty` indicates that one half of the buffer is available, the next portion of the WAV file is read from the SD card and written into that section of the I2S buffer.
-
-As a result, DMA transmission and SD-card data loading operate concurrently:
-
-```text
-SD Card
-   │
-   │ SPI / FatFs
-   ▼
-WAV File
-   │
-   ▼
-8-bit Mono PCM
-   │
-   │ Format Conversion
-   ▼
-16-bit Stereo Samples
-   │
-   ▼
-I2S DMA Buffer
-   │
-   ├── Half 1 ──► I2S ──► TAS5805M
-   │
-   └── Half 2 ──► I2S ──► TAS5805M
-```
-
-This architecture allows the processor to refill one section of the buffer while the DMA peripheral continuously transmits the other section.
-
-## 8-bit Mono to 16-bit Stereo Conversion
-
-The input WAV samples are unsigned 8-bit values ranging from 0 to 255.
-
-The conversion to signed 16-bit audio can be expressed as:
-
-[
-x_{signed} = x_{unsigned} - 128
-]
-
-The resulting value is then scaled to 16-bit resolution:
-
-[
-x_{16bit} = (x_{unsigned} - 128) \ll 8
-]
-
-Because the source file contains only one channel, the converted sample is duplicated:
-
-[
-L = x_{16bit}
-]
-
-[
-R = x_{16bit}
-]
-
-Therefore, a single mono input sample becomes one left-channel sample and one right-channel sample.
-
-A representative implementation is:
+9. Start the WAV player:
 
 ```c
-static int16_t Convert_8bit_To_16bit(uint8_t sample)
+Start_WAV("music.wav");
+```
+
+10. Keep the audio engine running inside the main loop:
+
+```c
+while (1)
 {
-    return ((int16_t)sample - 128) << 8;
+    Update_Audio();
 }
 ```
 
-The resulting sample can then be written to both stereo channels.
-
-## Testing Without an SD Card
-
-The SD-card subsystem can be bypassed completely by using the built-in sine-wave generator.
-
-During initialization, disable the file-system and WAV playback functions and start the sine-wave generator instead:
+The complete initialization sequence in `main()` is therefore:
 
 ```c
-/* SD card initialization */
-// f_mount(&fs, "", 1);
+HAL_Delay(500);
+
+fres = f_mount(&fs, "", 1);
 
 TAS5805M_Init(&hi2c1, true, 85, true);
 TAS5805M_HardwareReset(PDN_TAS_GPIO_Port, PDN_TAS_Pin);
 HAL_Delay(20);
 
-/* WAV playback */
-// Start_WAV("music.wav");
+Start_WAV("music.wav");
 
-/* Sine-wave test */
+while (1)
+{
+    Update_Audio();
+}
+```
+
+## TAS5805M Initialization
+
+The main TAS5805M configuration function is:
+
+```c
+TAS5805M_Init(&hi2c1, true, 85, true);
+```
+
+Its function prototype is:
+
+```c
+void TAS5805M_Init(I2C_HandleTypeDef *hi2c,
+                   bool enable_diag,
+                   uint8_t volume_percent,
+                   bool is_mono);
+```
+
+Each parameter controls a different part of the amplifier configuration.
+
+### 1. `hi2c`
+
+```c
+&hi2c1
+```
+
+This is the STM32 HAL I2C handle used to communicate with the TAS5805M.
+
+For example, if the amplifier is connected to `I2C1`, the CubeMX-generated handle is normally:
+
+```c
+I2C_HandleTypeDef hi2c1;
+```
+
+and the initialization function receives its address:
+
+```c
+&hi2c1
+```
+
+The TAS5805M is therefore configured through the STM32's I2C peripheral.
+
+### 2. `enable_diag`
+
+```c
+true
+```
+
+This enables the diagnostic functionality of the TAS5805M driver.
+
+When diagnostics are enabled, the driver can print useful information through the configured `printf` output, such as initialization messages, register information, amplifier status, and fault conditions.
+
+For debugging and hardware bring-up, it is recommended to use:
+
+```c
+true
+```
+
+For a normal production build where diagnostic output is not required, it can be disabled:
+
+```c
+false
+```
+
+For example:
+
+```c
+TAS5805M_Init(&hi2c1, false, 85, true);
+```
+
+The exact messages printed depend on the implementation of `tas5805m.c` and how `printf` is redirected in the STM32 project.
+
+### 3. `volume_percent`
+
+```c
+85
+```
+
+This parameter specifies the desired digital volume as a percentage.
+
+The range is:
+
+```text
+0   = minimum volume
+100 = maximum volume
+```
+
+Therefore:
+
+```c
+TAS5805M_Init(&hi2c1, true, 85, true);
+```
+
+configures the amplifier for approximately **85% volume**.
+
+Examples:
+
+```c
+TAS5805M_Init(&hi2c1, true, 50, true);   // 50% volume
+TAS5805M_Init(&hi2c1, true, 75, true);   // 75% volume
+TAS5805M_Init(&hi2c1, true, 100, true);  // 100% volume
+```
+
+Using a lower value during initial hardware testing is generally preferable, especially when connecting a speaker for the first time.
+
+### 4. `is_mono`
+
+```c
+true
+```
+
+This selects the output configuration.
+
+```text
+true  → Mono
+false → Stereo
+```
+
+Therefore:
+
+```c
+TAS5805M_Init(&hi2c1, true, 85, true);
+```
+
+means:
+
+```text
+I2C interface = hi2c1
+Diagnostics   = enabled
+Volume        = 85%
+Output        = Mono
+```
+
+For stereo operation:
+
+```c
+TAS5805M_Init(&hi2c1, true, 85, false);
+```
+
+The important point is that the WAV playback path in this project is **mono at the source**, but the audio samples are duplicated to both I2S channels:
+
+```c
+out_buf[i * 2]     = sample16;   // Left
+out_buf[i * 2 + 1] = sample16;   // Right
+```
+
+Thus, even though the source WAV file is mono, the I2S stream contains both left and right samples.
+
+## Recommended Initial Configuration
+
+For the first hardware test, the following configuration is recommended:
+
+```c
+TAS5805M_Init(&hi2c1, true, 50, true);
+```
+
+This provides:
+
+```text
+I2C       → I2C1
+Diagnostics → ON
+Volume    → 50%
+Output    → Mono
+```
+
+Once the hardware is confirmed to work correctly, the volume can be increased and stereo mode can be selected when required.
+
+## TAS5805M Startup Sequence
+
+Calling `TAS5805M_Init()` configures the amplifier, but the project also performs a specific startup sequence before audio playback.
+
+The sequence used by the project is:
+
+```c
+TAS5805M_HardwareReset(PDN_TAS_GPIO_Port, PDN_TAS_Pin);
+HAL_Delay(20);
+
+TAS5805M_SetState(TAS5805M_STATE_HIZ);
+HAL_Delay(20);
+
+TAS5805M_ClearFaults();
+HAL_Delay(20);
+
+TAS5805M_InitDSP();
+
+TAS5805M_SetState(TAS5805M_STATE_PLAY);
+HAL_Delay(100);
+```
+
+The basic purpose of this sequence is:
+
+```text
+Hardware Reset
+      ↓
+High-Z State
+      ↓
+Clear Faults
+      ↓
+Initialize DSP
+      ↓
+PLAY State
+      ↓
+Audio Output
+```
+
+This provides a controlled startup and avoids immediately enabling the amplifier before its configuration and DSP initialization have completed.
+
+## Complete Initialization Flow
+
+The project initialization can be understood as four independent stages.
+
+### Stage 1 — STM32 Peripheral Initialization
+
+```c
+HAL_Init();
+SystemClock_Config();
+
+MX_GPIO_Init();
+MX_DMA_Init();
+MX_SPI1_Init();
+MX_FATFS_Init();
+MX_I2C1_Init();
+MX_I2S2_Init();
+```
+
+This initializes the MCU, clocks, GPIO, DMA, SD-card SPI, I2C, and I2S peripherals.
+
+### Stage 2 — SD Card Initialization
+
+```c
+fres = f_mount(&fs, "", 1);
+```
+
+FatFs mounts the SD-card filesystem.
+
+### Stage 3 — TAS5805M Initialization
+
+```c
+TAS5805M_Init(&hi2c1, true, 85, true);
+TAS5805M_HardwareReset(PDN_TAS_GPIO_Port, PDN_TAS_Pin);
+HAL_Delay(20);
+```
+
+The TAS5805M driver is configured and the amplifier is hardware-reset.
+
+### Stage 4 — Audio Playback
+
+```c
+Start_WAV("music.wav");
+```
+
+The WAV file is opened, the first audio blocks are loaded into the DMA buffer, and I2S transmission starts.
+
+After that, the main loop continuously executes:
+
+```c
+Update_Audio();
+```
+
+## Audio Data Path
+
+The complete signal path is:
+
+```text
+SD Card
+   │
+   │ SPI
+   ▼
+FatFs / WAV File
+   │
+   │ 8-bit Unsigned PCM
+   ▼
+Conversion
+   │
+   │ 16-bit Signed Stereo
+   ▼
+I2S DMA Buffer
+   │
+   │ I2S @ 48 kHz
+   ▼
+TAS5805M
+   │
+   ▼
+Class-D Power Amplifier
+   │
+   ▼
+Speaker
+```
+
+## WAV Format
+
+The current implementation expects:
+
+```text
+Sample Rate : 48,000 Hz
+Bit Depth   : 8-bit
+Encoding    : Unsigned PCM
+Channels    : Mono
+File Type   : WAV
+```
+
+The file should be named:
+
+```text
+music.wav
+```
+
+and placed in the root directory of the SD card.
+
+The current implementation skips the first 44 bytes:
+
+```c
+f_lseek(&fil, 44);
+```
+
+Therefore, it is intended for standard PCM WAV files with a conventional 44-byte header.
+
+For more general WAV compatibility, a proper RIFF/WAV parser should be implemented instead of assuming a fixed 44-byte header.
+
+## Audio Format Conversion
+
+The source audio is 8-bit unsigned PCM. Each sample has a range of:
+
+```text
+0 ... 255
+```
+
+The midpoint is 128, so the sample is first shifted around zero:
+
+```c
+(int16_t)in_buf[i] - 128
+```
+
+It is then expanded to 16-bit resolution:
+
+```c
+((int16_t)in_buf[i] - 128) << 8
+```
+
+Finally, the same sample is written to both channels:
+
+```c
+out_buf[i * 2]     = sample16;
+out_buf[i * 2 + 1] = sample16;
+```
+
+The result is a 16-bit stereo I2S stream generated from a mono 8-bit source.
+
+## DMA Ping-Pong Buffering
+
+The project uses a double-buffer style mechanism to continuously provide data to the I2S peripheral.
+
+The buffer is defined as:
+
+```c
+#define CHUNK_SIZE 2048
+#define I2S_BUFFER_SAMPLES (CHUNK_SIZE * 4)
+
+int16_t i2s_buffer[I2S_BUFFER_SAMPLES];
+```
+
+Each 8-bit mono sample becomes two 16-bit I2S samples:
+
+```text
+1 input sample
+    ↓
+1 left sample + 1 right sample
+    ↓
+2 int16_t values
+```
+
+Therefore, one 2048-byte input chunk produces 4096 `int16_t` values in the output buffer.
+
+The DMA callbacks indicate which half of the buffer has finished transmitting:
+
+```c
+void HAL_I2S_TxHalfCpltCallback(I2S_HandleTypeDef *hi2s)
+{
+    if (hi2s->Instance == SPI2)
+        buffer_half_empty = 1;
+}
+
+void HAL_I2S_TxCpltCallback(I2S_HandleTypeDef *hi2s)
+{
+    if (hi2s->Instance == SPI2)
+        buffer_half_empty = 2;
+}
+```
+
+`Update_Audio()` then refills the corresponding half from the SD card.
+
+## Automatic WAV Looping
+
+When the end of the file is reached, the player seeks back to the beginning of the audio data:
+
+```c
+f_lseek(&fil, 44);
+```
+
+and continues reading.
+
+This produces continuous playback:
+
+```text
+music.wav
+   ↓
+End of file
+   ↓
+Seek to byte 44
+   ↓
+Play again
+   ↓
+Repeat
+```
+
+## Testing Without an SD Card
+
+The project also contains a sine-wave test mode.
+
+Instead of:
+
+```c
+Start_WAV("music.wav");
+```
+
+use:
+
+```c
 Start_Sine();
 ```
 
-Then, inside the main loop:
+and instead of:
 
 ```c
+Update_Audio();
+```
+
+use:
+
+```c
+Update_Sine();
+```
+
+The relevant configuration becomes:
+
+```c
+TAS5805M_Init(&hi2c1, true, 50, true);
+TAS5805M_HardwareReset(PDN_TAS_GPIO_Port, PDN_TAS_Pin);
+HAL_Delay(20);
+
+Start_Sine();
+
 while (1)
 {
-    /* WAV playback */
-    // Update_Audio();
-
-    /* Sine-wave playback */
     Update_Sine();
 }
 ```
 
-This mode is particularly useful during initial hardware testing because it eliminates the SD card, FatFs, and WAV parsing from the test path.
+The built-in generator produces a 440 Hz sine wave:
 
-If the 440 Hz tone is reproduced correctly, the I2C configuration, I2S interface, DMA operation, and TAS5805M audio path can be considered operational.
-
-## Project Structure
-
-A typical implementation can be organized as follows:
-
-```text
-STM32_TAS5805M_Player/
-│
-├── Core/
-│   ├── Inc/
-│   │   ├── main.h
-│   │   └── tas5805m.h
-│   │
-│   └── Src/
-│       ├── main.c
-│       └── tas5805m.c
-│
-├── FATFS/
-│   └── ...
-│
-├── Drivers/
-│   └── ...
-│
-└── README.md
+```c
+#define SINE_FREQ_HZ 440.0f
+#define SAMPLE_RATE  48000.0f
+#define AMPLITUDE    8000.0f
 ```
 
-The exact structure may vary depending on the STM32CubeIDE/CubeMX project configuration.
+This mode is useful for verifying the TAS5805M, I2C configuration, I2S clock, DMA, and speaker output without involving the SD-card subsystem.
 
-## Summary
+## Minimal Quick-Start Example
 
-This project provides a complete STM32-based audio playback framework for the **TAS5805M** digital amplifier. It combines I2C-based amplifier configuration, I2S audio transmission, DMA-driven ping-pong buffering, SD-card WAV playback, real-time format conversion, and an internal sine-wave test source.
+For a first test, the essential application code can be reduced to:
 
-The architecture is designed to provide a simple and reusable foundation for embedded audio applications while keeping RAM usage and processor overhead relatively low.
+```c
+int main(void)
+{
+    HAL_Init();
+    SystemClock_Config();
+
+    MX_GPIO_Init();
+    MX_DMA_Init();
+    MX_SPI1_Init();
+    MX_FATFS_Init();
+    MX_I2C1_Init();
+    MX_I2S2_Init();
+
+    HAL_Delay(500);
+
+    /* Mount SD card */
+    f_mount(&fs, "", 1);
+
+    /* Initialize TAS5805M:
+       I2C1, diagnostics ON, 50% volume, mono */
+    TAS5805M_Init(&hi2c1, true, 50, true);
+
+    /* Hardware reset */
+    TAS5805M_HardwareReset(PDN_TAS_GPIO_Port, PDN_TAS_Pin);
+    HAL_Delay(20);
+
+    /* Start WAV playback */
+    Start_WAV("music.wav");
+
+    while (1)
+    {
+        Update_Audio();
+    }
+}
+```
+
+For stereo output:
+
+```c
+TAS5805M_Init(&hi2c1, true, 50, false);
+```
+
+For diagnostics disabled:
+
+```c
+TAS5805M_Init(&hi2c1, false, 50, true);
+```
+
+For maximum configured volume:
+
+```c
+TAS5805M_Init(&hi2c1, true, 100, true);
+```
+
+The four parameters can therefore be remembered as:
+
+```text
+TAS5805M_Init(
+    I2C_Handle,       // Which I2C peripheral
+    Diagnostics,      // true = enable printf diagnostics
+    Volume,           // 0 ... 100 %
+    Mono              // true = mono, false = stereo
+);
+```
+
+For example:
+
+```c
+TAS5805M_Init(&hi2c1, true, 85, true);
+```
+
+means:
+
+**I2C1 + diagnostics enabled + 85% volume + mono output.**
+
+This is the recommended configuration format to use throughout the project documentation because it makes the meaning of each argument immediately clear.
